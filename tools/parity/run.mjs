@@ -22,7 +22,7 @@ const urls = [
   'https://www.iana.org/help/example-domains',
   'https://quotes.toscrape.com/js/',
   'http://127.0.0.1:8080/',
-  'https://www.w3.org/Icons/w3c_home.png',
+  'https://example.com/',
 ];
 const viewport = { width: 1280, height: 800 };
 const capture = 'viewport';
@@ -33,18 +33,19 @@ const quality = 80;
 async function textSample(url, worker) {
   let text;
   const result = await runTool(async () => {
+    let html;
     if (worker) {
       const response = await renderRequest({
         operation: 'readPage',
         url,
-        options: { maxLength: 200000 },
+        options: { format: 'html' },
       });
       assert.equal(response.truncated, false);
       url = response.finalUrl;
-      text = response.data;
-    } else {
-      text = (await extractWithSpa('', { url })).textContent;
+      assert.equal(response.contentType, 'text/html');
+      html = response.data;
     }
+    text = (await extractWithSpa('', { url }, html)).textContent;
     const sourceId = 's1';
     return readPage(
       {
@@ -113,7 +114,6 @@ function compareText(url, local, remote) {
   const b = body(remote.result);
   envelope(a, b);
   if (url === urls[2]) assert.equal(a.error?.code, 'blocked_address');
-  else if (url === urls[3]) assert.equal(a.error?.code, 'extraction_failed');
   else {
     assert.ok(a.retrieval && b.retrieval, 'missing retrieval');
     const left = normalize(local.text);
@@ -179,7 +179,7 @@ async function compareShots(url, local, remote) {
   );
 }
 
-const [mode, file] = process.argv.slice(2);
+const [mode, file, differences] = process.argv.slice(2);
 if (mode === 'worker') {
   const readiness = await workerReadiness();
   console.log(readiness);
@@ -220,6 +220,13 @@ if (mode === 'worker') {
         report[label] = (await check()) ?? 'pass';
       } catch (error) {
         report[label] = error.message.slice(0, 300);
+        if (differences && label === 'extraction' && local.text && text.text) {
+          await writeFile(
+            differences + '-' + urls.indexOf(url) + '.json',
+            JSON.stringify({ url, local: normalize(local.text), worker: normalize(text.text) }),
+            { mode: 0o600, flag: 'wx' }
+          );
+        }
         process.exitCode = 1;
       }
     }

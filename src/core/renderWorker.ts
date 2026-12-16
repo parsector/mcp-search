@@ -17,7 +17,7 @@ const apiVersion = '1';
 const maxLength = z.int().min(1000).max(200000).optional();
 const options = {
   readiness: z.strictObject({}),
-  readPage: z.strictObject({ maxLength }),
+  readPage: z.strictObject({ maxLength, format: z.enum(['text', 'html']).optional() }),
   extract: z.strictObject({ maxLength, selector: z.string().optional() }),
   screenshot: z
     .strictObject({
@@ -52,7 +52,11 @@ const responses = {
     instanceId: z.string(),
     versions: z.object({ imageDigest: z.string(), chromium: z.string(), playwright: z.string() }),
   }),
-  readPage: z.object({ ...rendered, contentType: z.literal('text/plain'), data: z.string() }),
+  readPage: z.object({
+    ...rendered,
+    contentType: z.enum(['text/plain', 'text/html']),
+    data: z.string(),
+  }),
   extract: z.object({ ...rendered, contentType: z.literal('text/markdown'), data: z.string() }),
   screenshot: z.object({
     ...rendered,
@@ -216,10 +220,18 @@ export async function renderRequest<R extends Request>(
   const header = envelope.safeParse(raw);
   if (!header.success || header.data.requestId !== requestId) throw unavailable();
   const { error } = header.data;
+  if (error?.code === 'unknown_option' && operation === 'readPage' && request.options?.format)
+    throw unavailable();
   if (error) throw workerError(error.code, error.retryAfterMs);
   const response = responses[operation].safeParse(raw);
   if (!response.success) throw unavailable();
   const result = response.data;
+  if (operation === 'readPage' && 'contentType' in result) {
+    const html = request.options?.format === 'html';
+    if (result.contentType !== (html ? 'text/html' : 'text/plain')) throw unavailable();
+    if (html && (result.truncated || Buffer.byteLength(result.data) > 4 * 1024 * 1024))
+      throw new ControlError('limit_exceeded');
+  }
   if ('finalUrl' in result) {
     assertPublicHttpUrl(result.finalUrl);
     const final = new URL(result.finalUrl);

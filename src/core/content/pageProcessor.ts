@@ -20,6 +20,8 @@ import { extractWithReadability } from './extractors/readabilityExtractor';
 import { extractWithCheerio } from './extractors/cheerioExtractor';
 import {
   renderSpa,
+  inspectSnapshot,
+  minContentThreshold,
   convertRendered,
   extractWithSpa,
   getVisibleHtmlTextLength,
@@ -168,6 +170,7 @@ type Processed = Awaited<ReturnType<typeof processPage>>;
 type ExtractionJob = { html: string; url: string; spa: boolean };
 type Reply =
   | { kind: 'render'; visible: number }
+  | { kind: 'insufficient' }
   | { kind: 'limit' | 'failed' }
   | { kind: 'result'; value: Processed | ExtractionResult };
 
@@ -175,10 +178,15 @@ type Reply =
 // Use a disposable worker for large or structurally dense inputs. It has no
 // endpoint credentials, shared page state or browser authority.
 async function isolated(job: Job, token?: PageToken): Promise<Processed>;
-async function isolated(job: ExtractionJob, token?: PageToken): Promise<ExtractionResult>;
+async function isolated(
+  job: ExtractionJob,
+  token?: PageToken,
+  renderedHtml?: string
+): Promise<ExtractionResult>;
 async function isolated(
   job: Job | ExtractionJob,
-  token?: PageToken
+  token?: PageToken,
+  renderedHtml?: string
 ): Promise<Processed | ExtractionResult> {
   const { signal } = scope();
   const source = import.meta.url.endsWith('.ts');
@@ -207,6 +215,13 @@ async function isolated(
       worker.on('message', (message: Reply) => {
         if (signal.aborted) return;
         if (message.kind === 'render') {
+          if (renderedHtml !== undefined) {
+            worker.postMessage({
+              renderedHtml,
+              maxBytes: scope().budget.limits.decodedBytes,
+            });
+            return;
+          }
           track(renderSpa(job.html, { url: job.url }, message.visible, token))
             .then(
               result => worker.postMessage(result),
@@ -226,6 +241,8 @@ async function isolated(
               }
             )
             .catch(fail);
+        } else if (message.kind === 'insufficient') {
+          reject(new ExtractionError('SPA extraction produced insufficient content'));
         } else if (message.kind === 'result') resolve(message.value);
         else if (message.kind === 'limit') reject(new ControlError('limit_exceeded'));
         else if (isRenderError(renderError)) reject(renderError);
@@ -246,9 +263,17 @@ if (parentPort && workerData?.type === 'process_page') {
       port.once('message', result => {
         if (!result) return reject(new BrowserFailureError());
         try {
+          if (result.renderedHtml !== undefined) {
+            const data = inspectSnapshot(result.renderedHtml, result.maxBytes);
+            if (data.contentLength < minContentThreshold) {
+              port.postMessage({ kind: 'insufficient' });
+              return;
+            }
+            return resolve(convertRendered(data, true));
+          }
           resolve(convertRendered(result.extractedData, result.browserSettled));
-        } catch {
-          reject(new BrowserFailureError());
+        } catch (error) {
+          reject(error instanceof ControlError ? error : new BrowserFailureError());
         }
       });
       port.postMessage({ kind: 'render', visible: getVisibleHtmlTextLength(workerData.job.html) });
@@ -281,9 +306,16 @@ export function extractContent(
   });
 }
 
-export async function prepareSpa(html: string, url: string, token?: PageToken) {
+export async function prepareSpa(
+  html: string,
+  url: string,
+  token?: PageToken,
+  renderedHtml?: string
+) {
   checkDeadline();
-  const extraction = await isolated({ html, url, spa: true }, token);
+  if (renderedHtml !== undefined)
+    requireLimit(Buffer.byteLength(renderedHtml) <= scope().budget.limits.decodedBytes);
+  const extraction = await isolated({ html, url, spa: true }, token, renderedHtml);
   scope().budget.charge('textBytes', textBytes(extraction));
   return extraction;
 }

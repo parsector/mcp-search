@@ -94,6 +94,36 @@ test('rejects a mismatched requestId even on valid content', async () => {
   respond({ ...success, requestId: 'different' });
   await expect(renderRequest(request)).rejects.toMatchObject({ reason: 'capability_unavailable' });
 });
+test('requires complete HTML in response to an explicit HTML request', async () => {
+  const html = { ...request, options: { format: 'html' as const } };
+  const response = { ...success, contentType: 'text/html', data: '<p>café</p>' };
+  respond(response);
+  await expect(renderRequest(html)).resolves.toEqual(response);
+  expect(requests[0]).toMatchObject({ options: { format: 'html' } });
+  await expect(renderRequest(request)).rejects.toMatchObject({ reason: 'capability_unavailable' });
+  respond(success);
+  await expect(renderRequest(html)).rejects.toMatchObject({ reason: 'capability_unavailable' });
+  for (const invalid of [{ truncated: true }, { data: 'é'.repeat(2 * 1024 * 1024) + '!' }]) {
+    respond({ ...response, ...invalid });
+    await expect(renderRequest(html)).rejects.toMatchObject({ reason: 'limit_exceeded' });
+  }
+});
+
+test.each([
+  ['unknown_option', 'capability_unavailable'],
+  ['too_large', 'limit_exceeded'],
+])('maps HTML refusal %s without disclosing worker details', async (code, expected) => {
+  respond({ error: { code, message: [token, path, url, 'private-query'].join(' ') } });
+  const result = await runTool(async () => {
+    await renderRequest({ ...request, options: { format: 'html' as const } });
+    throw new Error('unexpected success');
+  });
+  const body = Result.parse(result.structuredContent);
+  expect(body.error?.code).toBe(expected);
+  expect(body.payload).toBeNull();
+  for (const value of [token, path, url, 'private-query'])
+    expect(JSON.stringify(result)).not.toContain(value);
+});
 test.each([undefined, 1, '1.0', '2'])(
   'requires exact readiness major, received %s',
   async apiVersion => {
