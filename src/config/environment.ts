@@ -39,6 +39,12 @@ const EnvironmentSchema = z
 
     // Optional environment variables with defaults
     DATA_DIR: z.string().optional(),
+    RENDER_WORKER_SOCKET: z
+      .string()
+      .regex(/\S/)
+      .refine(path => !path.includes('\0'))
+      .optional(),
+    RENDER_WORKER_TOKEN: z.string().regex(/\S/).optional(),
     SIMILARITY_THRESHOLD: z.coerce.number().min(0).max(1).default(0.6),
     EMBEDDING_TOKENS_SIZE: z.coerce.number().int().min(16).max(8192).default(512),
 
@@ -60,6 +66,12 @@ const EnvironmentSchema = z
     NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   })
   .superRefine((env, ctx) => {
+    if ((env.RENDER_WORKER_SOCKET === undefined) !== (env.RENDER_WORKER_TOKEN === undefined)) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'RENDER_WORKER_SOCKET and RENDER_WORKER_TOKEN must be set together',
+      });
+    }
     if (
       env.ALLOW_EMBEDDING_DISCLOSURE &&
       env.ENABLE_SIMILARITY_SEARCH !== 'false' &&

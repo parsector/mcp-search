@@ -13,6 +13,7 @@ export interface ExtractionResult {
   lang?: string;
   extractionMethod: 'readability' | 'cheerio' | 'browser' | 'raw';
   renderedHtml?: string;
+  finalUrl?: string;
   browserSettled?: boolean;
   note?: string;
 }

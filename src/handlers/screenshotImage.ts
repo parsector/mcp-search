@@ -1,8 +1,39 @@
 import type { Page } from 'playwright';
+import { BrowserFailureError } from '../core/errors';
+import { requireLimit } from '../core/security/budget';
 
 export const MAX_PIXELS = 1_150_000;
 export const MAX_EDGE = 1568;
 export const MAX_BASE64 = 1_500_000;
+
+// v1 reports neither the size of a content clip nor the extent of truncation.
+// Read Chromium's baseline/progressive JPEG frame before charging image pixels.
+export function workerImageSize(data: string) {
+  requireLimit(data.length <= MAX_BASE64);
+  const image = Buffer.from(data, 'base64');
+  if (
+    image.length < 4 ||
+    image.readUInt16BE(0) !== 0xffd8 ||
+    image.readUInt16BE(image.length - 2) !== 0xffd9
+  )
+    throw new BrowserFailureError();
+  let offset = 2;
+  while (offset + 4 <= image.length && image[offset] === 0xff) {
+    const marker = image[offset + 1];
+    const length = image.readUInt16BE(offset + 2);
+    if (length < 2 || offset + 2 + length > image.length || marker === 0xda) break;
+    if (marker === 0xc0 || marker === 0xc2) {
+      if (length < 11) break;
+      const height = image.readUInt16BE(offset + 5);
+      const width = image.readUInt16BE(offset + 7);
+      if (!width || !height) break;
+      requireLimit(Math.max(width, height) <= MAX_EDGE);
+      return { width, height, bytes: image.length };
+    }
+    offset += 2 + length;
+  }
+  throw new BrowserFailureError();
+}
 
 export function fitDimensions(
   width: number,

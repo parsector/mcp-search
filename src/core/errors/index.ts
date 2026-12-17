@@ -128,6 +128,8 @@ export class BrowserFailureError extends Error {
     this.name = 'BrowserFailureError';
   }
 }
+export class WorkerInputError extends Error {}
+
 export class UrlInputError extends Error {
   constructor(public readonly code: 'invalid_url' | 'unsupported_scheme') {
     super(code);
@@ -205,6 +207,7 @@ export function toToolError(cause: unknown, ctx: ToolErrorContext = {}): ToolErr
   let code: ToolErrorCode = ctx.code ?? 'internal_error';
   if (!ctx.code) {
     if (cause instanceof ControlError) code = cause.reason;
+    else if (cause instanceof WorkerInputError) code = 'invalid_input';
     else if (cause instanceof UrlInputError) code = cause.code;
     else if (cause instanceof Error && cause.name === 'BlockedAddressError')
       code = 'blocked_address';

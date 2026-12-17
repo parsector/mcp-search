@@ -1,12 +1,18 @@
 import type { Page as SpaPage } from 'playwright';
+import { openSnapshot, type Snapshot } from './snapshot';
 import {
   type PageToken,
+  claimNavigation,
+  browserRequest,
   withAcquisition,
   withPage,
   scope,
   requireLimit,
 } from '../../security/budget';
-import { capabilityState, withBrowser } from '../../security/capabilities';
+import { capabilityState, withBrowser, withRenderWorker } from '../../security/capabilities';
+import { getEnvironment } from '../../../config/environment';
+import { renderRequest } from '../../renderWorker';
+import { inspectOutbound } from '../../security/outbound/inspector';
 import { ControlError } from '../../errors';
 import { assertPublicHttpUrl } from '../../security/publicHttpUrl';
 import { randomUUID } from 'node:crypto';
@@ -145,6 +151,201 @@ async function navigate(
   await page.waitForTimeout(SPA_EXTRACTION_OPTIONS.navigationSettleMs);
 }
 
+export const minContentThreshold = 500;
+
+function inspectionOptions(maxBytes: number, marker: string) {
+  return {
+    maxBytes,
+    allNonTextual: ALL_NON_TEXTUAL_SELECTORS,
+    deferred: `head, ${STYLE_SELECTORS}`,
+    noise: NOISE_SELECTORS,
+    pageHeaders: PAGE_HEADER_SELECTORS,
+    content: CONTENT_SELECTORS,
+    headings: HEADING_SELECTORS,
+    bodyTextThreshold: SPA_EXTRACTION_OPTIONS.bodyTextThreshold,
+    marker,
+  };
+}
+
+// This function is serialized by Playwright. Keep the two DOM implementations
+// behind the same selectors, visibility checks, heading markers and cleanup.
+function inspectDocument(
+  selectors: {
+    maxBytes: number;
+    allNonTextual: string;
+    deferred: string;
+    noise: string;
+    pageHeaders: string;
+    content: string;
+    headings: string;
+    bodyTextThreshold: number;
+    marker: string;
+  },
+  snapshot?: Snapshot
+) {
+  const view = snapshot?.view ?? window;
+  const { document, Element, HTMLElement, Text } = view;
+  const getComputedStyle = view.getComputedStyle.bind(view);
+  const title = document.title || undefined;
+  const lang =
+    document.documentElement.lang ||
+    document.querySelector('html')?.getAttribute('lang') ||
+    undefined;
+
+  // Keep stylesheets active until Chromium has measured visibility and text.
+  const deferred = selectors.deferred.split(',').map(selector => selector.trim());
+  for (const selectorGroup of [selectors.allNonTextual, selectors.noise, selectors.pageHeaders]) {
+    selectorGroup
+      .split(',')
+      .map(selector => selector.trim())
+      .filter(selector => !deferred.includes(selector))
+      .forEach(selector =>
+        document.querySelectorAll(selector).forEach(element => element.remove())
+      );
+  }
+
+  // On a non-rendered root innerText falls back to raw textContent.
+  // display: contents has no box of its own, but its text can still render.
+  const hasRenderedBox = (element: Element): boolean => {
+    let box = element;
+    while (box.parentElement && getComputedStyle(box).display === 'contents') {
+      box = box.parentElement;
+    }
+    return snapshot ? snapshot.hasBox(box) : box.checkVisibility();
+  };
+  const renderedText = (element: HTMLElement): string =>
+    hasRenderedBox(element) ? (snapshot ? snapshot.innerText(element) : element.innerText) : '';
+  const contentSelectors = [
+    ...selectors.content.split(',').map(selector => selector.trim()),
+    '#app',
+    '#root',
+    '[data-reactroot]',
+    '.app',
+  ];
+  let contentElement = document.body;
+  for (const selector of contentSelectors) {
+    const element = document.querySelector(selector);
+    if (element instanceof HTMLElement && renderedText(element).trim()) {
+      contentElement = element;
+      break;
+    }
+  }
+
+  // Batch layout reads before inserting markers. Keep hidden fragments in
+  // place until after innerText so sibling selectors still match.
+  const headings: { heading: HTMLElement; first: Text }[] = [];
+  const hiddenHeadings: HTMLElement[] = [];
+  const hiddenElements = new Set<Element>();
+  document.querySelectorAll(selectors.headings).forEach(heading => {
+    if (!(heading instanceof HTMLElement)) return;
+    const walker = document.createTreeWalker(heading);
+    let first: Text | undefined;
+    // Walk through hidden elements: a descendant can restore visibility.
+    for (let node: Node | null = heading; node; node = walker.nextNode()) {
+      if (node instanceof Element) {
+        const style = getComputedStyle(node);
+        if (
+          style.visibility !== 'visible' ||
+          style.getPropertyValue('content-visibility') === 'hidden' ||
+          !hasRenderedBox(node)
+        ) {
+          hiddenElements.add(node);
+        }
+      } else if (
+        node instanceof Text &&
+        node.parentElement &&
+        !hiddenElements.has(node.parentElement)
+      ) {
+        if (!first && node.data.trim()) first = node;
+      }
+    }
+    if (!first) {
+      hiddenHeadings.push(heading);
+    } else if (heading.matches('h1,h2,h3,h4,h5,h6')) {
+      headings.push({ heading, first });
+    }
+  });
+
+  // The marker must inherit the first visible fragment's style, even
+  // when the heading itself has visibility: hidden.
+  const markers = headings.map(({ first }, index) => {
+    const node = document.createTextNode(`~${selectors.marker}~${index}~`);
+    first.before(node);
+    return node;
+  });
+  const pattern = new RegExp(`~${selectors.marker}~\\d+~`, 'gi');
+  const normalize = (text: string): string => text.replace(pattern, '').replace(/\s+/g, ' ').trim();
+  let markedText = renderedText(contentElement);
+  let textContent = normalize(markedText);
+  // Some sites place the useful text outside the first matching content
+  // selector. Use visible body text and its HTML when it is more complete.
+  if (contentElement !== document.body && textContent.length < selectors.bodyTextThreshold) {
+    const markedBody = renderedText(document.body);
+    const bodyText = normalize(markedBody);
+    if (bodyText.length > textContent.length) {
+      contentElement = document.body;
+      textContent = bodyText;
+      markedText = markedBody;
+    }
+  }
+  markers.forEach((node, index) => {
+    node.remove();
+    headings[index].heading.setAttribute('data-' + selectors.marker, String(index));
+  });
+  hiddenHeadings.forEach(heading => heading.remove());
+  // Discard only direct text and hidden formatting (e.g. links). Keep
+  // child elements so visible descendants retain their original case.
+  for (const element of hiddenElements) {
+    const children = Array.from(element.children);
+    if (element.matches(selectors.headings)) element.replaceChildren(...children);
+    else element.replaceWith(...children);
+  }
+  document.querySelectorAll(selectors.deferred).forEach(element => element.remove());
+
+  const sectionPaths: string[] = [];
+  const collectSection = (heading: Element): void => {
+    if (!(heading instanceof HTMLElement)) return;
+    const text = heading.textContent?.trim();
+    if (text) sectionPaths.push(text);
+  };
+  contentElement.querySelectorAll(selectors.headings).forEach(collectSection);
+  if (sectionPaths.length === 0) {
+    document.querySelectorAll(selectors.headings).forEach(collectSection);
+  }
+
+  const cleanedHtml = contentElement.innerHTML;
+  if (
+    cleanedHtml.length > selectors.maxBytes ||
+    markedText.length > selectors.maxBytes ||
+    sectionPaths.reduce((sum, heading) => sum + heading.length, 0) > selectors.maxBytes
+  )
+    return null;
+  return {
+    title,
+    markedText,
+    excerpt:
+      textContent.length > 300
+        ? textContent.substring(0, 300).trim() + '...'
+        : textContent || undefined,
+    sectionPaths,
+    lang,
+    contentLength: textContent.length,
+    cleanedHtml,
+  };
+}
+
+export function inspectSnapshot(renderedHtml: string, maxBytes: number, inlineMarker?: string) {
+  const snapshot = openSnapshot(renderedHtml, inlineMarker);
+  const marker = randomUUID();
+  try {
+    const data = inspectDocument(inspectionOptions(maxBytes, marker), snapshot);
+    requireLimit(data !== null && Buffer.byteLength(data.cleanedHtml) <= maxBytes);
+    return { ...data, renderedHtml, marker };
+  } finally {
+    snapshot.view.close();
+  }
+}
+
 async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
   // Keep the rendered metadata before the text extractor removes head and scripts.
   const { budget } = scope();
@@ -157,180 +358,8 @@ async function extractRenderedPage(page: SpaPage): Promise<RenderedPageData> {
   );
   const marker = randomUUID();
   const extractedData = await page.evaluate(
-    (selectors: {
-      maxBytes: number;
-      allNonTextual: string;
-      deferred: string;
-      noise: string;
-      pageHeaders: string;
-      content: string;
-      headings: string;
-      bodyTextThreshold: number;
-      marker: string;
-    }) => {
-      const title = document.title || undefined;
-      const lang =
-        document.documentElement.lang ||
-        document.querySelector('html')?.getAttribute('lang') ||
-        undefined;
-
-      // Keep stylesheets active until Chromium has measured visibility and text.
-      const deferred = selectors.deferred.split(',').map(selector => selector.trim());
-      for (const selectorGroup of [
-        selectors.allNonTextual,
-        selectors.noise,
-        selectors.pageHeaders,
-      ]) {
-        selectorGroup
-          .split(',')
-          .map(selector => selector.trim())
-          .filter(selector => !deferred.includes(selector))
-          .forEach(selector =>
-            document.querySelectorAll(selector).forEach(element => element.remove())
-          );
-      }
-
-      // On a non-rendered root innerText falls back to raw textContent.
-      // display: contents has no box of its own, but its text can still render.
-      const hasRenderedBox = (element: Element): boolean => {
-        let box = element;
-        while (box.parentElement && getComputedStyle(box).display === 'contents') {
-          box = box.parentElement;
-        }
-        return box.checkVisibility();
-      };
-      const renderedText = (element: HTMLElement): string =>
-        hasRenderedBox(element) ? element.innerText : '';
-      const contentSelectors = [
-        ...selectors.content.split(',').map(selector => selector.trim()),
-        '#app',
-        '#root',
-        '[data-reactroot]',
-        '.app',
-      ];
-      let contentElement = document.body;
-      for (const selector of contentSelectors) {
-        const element = document.querySelector(selector);
-        if (element instanceof HTMLElement && renderedText(element).trim()) {
-          contentElement = element;
-          break;
-        }
-      }
-
-      // Batch layout reads before inserting markers. Keep hidden fragments in
-      // place until after innerText so sibling selectors still match.
-      const headings: { heading: HTMLElement; first: Text }[] = [];
-      const hiddenHeadings: HTMLElement[] = [];
-      const hiddenElements = new Set<Element>();
-      document.querySelectorAll(selectors.headings).forEach(heading => {
-        if (!(heading instanceof HTMLElement)) return;
-        const walker = document.createTreeWalker(heading);
-        let first: Text | undefined;
-        // Walk through hidden elements: a descendant can restore visibility.
-        for (let node: Node | null = heading; node; node = walker.nextNode()) {
-          if (node instanceof Element) {
-            const style = getComputedStyle(node);
-            if (
-              style.visibility !== 'visible' ||
-              style.getPropertyValue('content-visibility') === 'hidden' ||
-              !hasRenderedBox(node)
-            ) {
-              hiddenElements.add(node);
-            }
-          } else if (
-            node instanceof Text &&
-            node.parentElement &&
-            !hiddenElements.has(node.parentElement)
-          ) {
-            if (!first && node.data.trim()) first = node;
-          }
-        }
-        if (!first) {
-          hiddenHeadings.push(heading);
-        } else if (heading.matches('h1,h2,h3,h4,h5,h6')) {
-          headings.push({ heading, first });
-        }
-      });
-
-      // The marker must inherit the first visible fragment's style, even
-      // when the heading itself has visibility: hidden.
-      const markers = headings.map(({ first }, index) => {
-        const node = document.createTextNode(`~${selectors.marker}~${index}~`);
-        first.before(node);
-        return node;
-      });
-      const pattern = new RegExp(`~${selectors.marker}~\\d+~`, 'gi');
-      const normalize = (text: string): string =>
-        text.replace(pattern, '').replace(/\s+/g, ' ').trim();
-      let markedText = renderedText(contentElement);
-      let textContent = normalize(markedText);
-      // Some sites place the useful text outside the first matching content
-      // selector. Use visible body text and its HTML when it is more complete.
-      if (contentElement !== document.body && textContent.length < selectors.bodyTextThreshold) {
-        const markedBody = renderedText(document.body);
-        const bodyText = normalize(markedBody);
-        if (bodyText.length > textContent.length) {
-          contentElement = document.body;
-          textContent = bodyText;
-          markedText = markedBody;
-        }
-      }
-      markers.forEach((node, index) => {
-        node.remove();
-        headings[index].heading.setAttribute('data-' + selectors.marker, String(index));
-      });
-      hiddenHeadings.forEach(heading => heading.remove());
-      // Discard only direct text and hidden formatting (e.g. links). Keep
-      // child elements so visible descendants retain their original case.
-      for (const element of hiddenElements) {
-        const children = Array.from(element.children);
-        if (element.matches(selectors.headings)) element.replaceChildren(...children);
-        else element.replaceWith(...children);
-      }
-      document.querySelectorAll(selectors.deferred).forEach(element => element.remove());
-
-      const sectionPaths: string[] = [];
-      const collectSection = (heading: Element): void => {
-        if (!(heading instanceof HTMLElement)) return;
-        const text = heading.textContent?.trim();
-        if (text) sectionPaths.push(text);
-      };
-      contentElement.querySelectorAll(selectors.headings).forEach(collectSection);
-      if (sectionPaths.length === 0) {
-        document.querySelectorAll(selectors.headings).forEach(collectSection);
-      }
-
-      const cleanedHtml = contentElement.innerHTML;
-      if (
-        cleanedHtml.length > selectors.maxBytes ||
-        markedText.length > selectors.maxBytes ||
-        sectionPaths.reduce((sum, heading) => sum + heading.length, 0) > selectors.maxBytes
-      )
-        return null;
-      return {
-        title,
-        markedText,
-        excerpt:
-          textContent.length > 300
-            ? textContent.substring(0, 300).trim() + '...'
-            : textContent || undefined,
-        sectionPaths,
-        lang,
-        contentLength: textContent.length,
-        cleanedHtml,
-      };
-    },
-    {
-      maxBytes: budget.limits.decodedBytes,
-      allNonTextual: ALL_NON_TEXTUAL_SELECTORS,
-      deferred: `head, ${STYLE_SELECTORS}`,
-      noise: NOISE_SELECTORS,
-      pageHeaders: PAGE_HEADER_SELECTORS,
-      content: CONTENT_SELECTORS,
-      headings: HEADING_SELECTORS,
-      bodyTextThreshold: SPA_EXTRACTION_OPTIONS.bodyTextThreshold,
-      marker,
-    }
+    inspectDocument,
+    inspectionOptions(budget.limits.decodedBytes, marker)
   );
   requireLimit(
     extractedData !== null &&
@@ -369,12 +398,18 @@ export function stripHeadingMarkers(
 
 export async function extractWithSpa(
   html: string,
-  options: ExtractorOptions
+  options: ExtractorOptions,
+  renderedHtml?: string
 ): Promise<ExtractionResult> {
-  if (!capabilityState().capabilities.browserExtraction) throw new BrowserFailureError();
+  if (
+    renderedHtml === undefined &&
+    !getEnvironment().RENDER_WORKER_SOCKET &&
+    !capabilityState().capabilities.browserExtraction
+  )
+    throw new BrowserFailureError();
   return withPage(async token => {
     const { prepareSpa } = await import('../pageProcessor');
-    return prepareSpa(html, options.url, token);
+    return prepareSpa(html, options.url, token, renderedHtml);
   });
 }
 
@@ -408,6 +443,24 @@ export async function renderSpa(
 
   return withAcquisition('render', new URL(options.url).href, token, async () => {
     assertPublicHttpUrl(options.url);
+    if (getEnvironment().RENDER_WORKER_SOCKET) {
+      inspectOutbound([options.url], logger);
+      return withRenderWorker('browserExtraction', async () => {
+        claimNavigation(new URL(options.url).href);
+        browserRequest();
+        const { data: renderedHtml, finalUrl } = await renderRequest({
+          operation: 'readPage',
+          url: options.url,
+          options: { format: 'html' },
+        });
+        const { budget } = scope();
+        const maxBytes = budget.limits.decodedBytes;
+        const bytes = Buffer.byteLength(renderedHtml);
+        requireLimit(bytes <= maxBytes);
+        budget.meter('decodedBytes', bytes);
+        return { renderedHtml, maxBytes, finalUrl };
+      });
+    }
     try {
       return await withBrowser(async browser => {
         const context = await withTimeout(
@@ -528,7 +581,6 @@ export async function renderSpa(
           );
           let extractedData = await extractRenderedPage(page);
           let method = navigateFirst ? 'navigation' : 'setContent';
-          const minContentThreshold = 500;
           if (extractedData.contentLength < minContentThreshold) {
             const insufficientContentMessage = `SPA extraction produced insufficient content: ${extractedData.contentLength} < ${minContentThreshold} characters`;
             if (!navigateFirst) {

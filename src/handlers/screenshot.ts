@@ -1,11 +1,13 @@
 import { inspectOutbound } from '../core/security/outbound/inspector';
-import { withBrowser, capabilityState } from '../core/security/capabilities';
-import { withPage, scope } from '../core/security/budget';
+import { withBrowser, capabilityState, withRenderWorker } from '../core/security/capabilities';
+import { withPage, scope, browserRequest, claimNavigation } from '../core/security/budget';
+import { getEnvironment } from '../config/environment';
+import { renderRequest } from '../core/renderWorker';
 import { ControlError } from '../core/errors';
 import { TimeoutError } from '../mcp/errors';
 import type pino from 'pino';
 import type { Page } from 'playwright';
-import { ScreenshotInput } from '../mcp/schemas';
+import { ScreenshotInput, type ScreenshotInputType } from '../mcp/schemas';
 import { BrowserFailureError, UrlInputError } from '../core/errors';
 import {
   guardBrowserContext,
@@ -16,7 +18,7 @@ import { CONTENT_SELECTORS } from '../core/content/extractors/selectors';
 import { dismissConsentOverlay } from './screenshotOverlays';
 import { assertPublicHttpUrl, BlockedAddressError } from '../core/security/publicHttpUrl';
 
-import { fitDimensions, processScreenshot } from './screenshotImage';
+import { fitDimensions, processScreenshot, workerImageSize } from './screenshotImage';
 
 import type { ScreenshotPayload } from '../mcp/results/contract';
 import { runTool, publish, failure } from '../mcp/results/publish';
@@ -112,16 +114,61 @@ async function captureClip(
   }
 }
 
+function workerScreenshot(
+  input: ScreenshotInputType,
+  requestedUrl: string,
+  source: ReturnType<typeof record>
+) {
+  return withRenderWorker('screenshots', async () => {
+    const { capture, quality } = input;
+    const viewport =
+      capture === 'viewport'
+        ? fitDimensions(input.width, input.height)
+        : { width: input.width, height: 800 };
+    viewport.height = Math.max(240, viewport.height);
+    claimNavigation(requestedUrl);
+    browserRequest();
+    const shot = await renderRequest({
+      operation: 'screenshot',
+      url: requestedUrl,
+      options: { viewport, capture, quality, format: 'jpeg' },
+    });
+    const size = workerImageSize(shot.data);
+    scope().budget.image(size.width * size.height, size.bytes);
+    const downscaled =
+      capture === 'viewport' && (viewport.width < input.width || viewport.height < input.height);
+    return publish(
+      {
+        sources: [source],
+        truncated: shot.truncated,
+        payload: {
+          sourceId: source.sourceId,
+          url: shot.finalUrl,
+          ...(shot.finalUrl !== requestedUrl && { requestedUrl }),
+          capture,
+          ...size,
+          truncated: shot.truncated,
+          ...(downscaled && { downscaled: true }),
+          warnings: downscaled ? ['downscaled'] : [],
+        },
+      },
+      shot.data
+    );
+  });
+}
+
 export async function handleScreenshot(args: unknown, logger: pino.Logger) {
   const input = ScreenshotInput.parse(args);
   return runTool(async () => {
     const source = record('s1');
     if (!eligible(source)) return failure(null, { code: 'disclosure_denied' });
-    if (!capabilityState().capabilities.screenshots)
+    const worker = !!getEnvironment().RENDER_WORKER_SOCKET;
+    if (!worker && !capabilityState().capabilities.screenshots)
       return failure(undefined, { code: 'capability_unavailable' });
     try {
       inspectOutbound([input.url], logger);
       const requestedUrl = assertPublicHttpUrl(input.url);
+      if (worker) return await withPage(() => workerScreenshot(input, requestedUrl, source));
       return await withPage(() =>
         withBrowser(async browser => {
           const viewport =
@@ -197,6 +244,7 @@ export async function handleScreenshot(args: unknown, logger: pino.Logger) {
       );
     } catch (cause) {
       logger.warn({ reason: 'screenshot_failed' });
+      if (worker) return failure(cause);
       if (
         cause instanceof TimeoutError ||
         (cause instanceof Error && cause.name === 'TimeoutError')
