@@ -119,13 +119,13 @@ function findResponse(
 
   const response: FindPayload = {
     sourceId: 's1',
-    url: input.url,
+    url: page.finalUrl ?? input.url,
     title: page.metadata.title,
     ...(page.raw && { warnings: ['raw_fallback'], note: rawNote }),
     ...result,
     matches: result.matches.map(m => ({ ...m, sourceId: 's1' })),
   };
-  extractions.set(response, extracted(page, input.url));
+  extractions.set(response, extracted(page, response.url));
   scope().budget.charge('textBytes', textBytes(response));
   return withProvenance(response, page.provenance);
 }
@@ -376,8 +376,9 @@ async function retrieve(
   // Keep the original lexical reservation before ranking. A shorter preview
   // could give a query vector bytes already owed to a lexical hit. Charge
   // coverage with the final frame, once the retrieval method is known.
+  let responseUrl = input.url;
   const responseFields = (document: DocumentRow) => ({
-    url: input.url,
+    url: responseUrl,
     title: document.metadata?.title ?? document.title ?? null,
     sourceId: 's1',
     lastCrawled: crawlTime(document.last_crawled),
@@ -532,11 +533,13 @@ async function retrieve(
         await context?.sendProgress(100, 100, 'completed');
         return { result, url, generation: undefined };
       }
-      extractionFields = extracted(page, input.url);
+      responseUrl = page.finalUrl ?? input.url;
+      extractionFields = extracted(page, responseUrl);
       const fields = {
         title: metadata.title ?? undefined,
         metadata,
-        etag: response.etag,
+        // A shell's ETag cannot revalidate a separately rendered document.
+        etag: extraction.finalUrl ? undefined : response.etag,
         last_modified: response.lastModified,
         cursorHash,
         content_hash: page.provenance?.contentHash ?? sha256Hex(extraction.textContent),

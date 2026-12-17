@@ -10,6 +10,7 @@ export function boundaryOffsets(text, marked, marker) {
 }
 
 export function normalize({ text, boundaries }) {
+  assert.ok(Array.isArray(boundaries), 'missing inline boundary map');
   const edges = new Set(boundaries);
   let offset = 0;
   return text

@@ -1,4 +1,5 @@
 import { decide, withProvenance } from '../security/provenance';
+import { getEnvironment } from '../../config/environment';
 import { sha256Hex } from '../../utils/contentHash';
 import { chargePreparedChunks } from './chunkBudget';
 import { textBytes } from './textBytes';
@@ -152,7 +153,10 @@ async function processPage(job: Job, render: () => Promise<ExtractionResult>) {
   const extraction = await runExtractors(html, url, { render });
   let bytes = textBytes(extraction);
   requireLimit(bytes <= maxText);
-  const metadata = extractMetadata(extraction.renderedHtml ?? html, { url, extraction });
+  const metadata = extractMetadata(extraction.renderedHtml ?? html, {
+    url: extraction.finalUrl ?? url,
+    extraction,
+  });
   bytes += textBytes(metadata) + (job.find ? 0 : textBytes(metadata.title));
   requireLimit(bytes <= maxText);
   const chunks = job.find
@@ -227,6 +231,7 @@ async function isolated(
               result => worker.postMessage(result),
               error => {
                 if (
+                  getEnvironment().RENDER_WORKER_SOCKET ||
                   ('spa' in job && job.spa) ||
                   error instanceof CredentialDetectedError ||
                   (error instanceof ControlError && error.reason === 'limit_exceeded')
@@ -269,7 +274,9 @@ if (parentPort && workerData?.type === 'process_page') {
               port.postMessage({ kind: 'insufficient' });
               return;
             }
-            return resolve(convertRendered(data, true));
+            const extraction = convertRendered(data, true);
+            if (result.finalUrl) extraction.finalUrl = result.finalUrl;
+            return resolve(extraction);
           }
           resolve(convertRendered(result.extractedData, result.browserSettled));
         } catch (error) {

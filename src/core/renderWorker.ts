@@ -102,6 +102,13 @@ type Request = {
 
 const unavailable = () => new ControlError('capability_unavailable');
 
+// A v1 instance can support screenshots but predate HTML snapshots.
+export class UnsupportedPageFormat extends ControlError {
+  constructor() {
+    super('capability_unavailable');
+  }
+}
+
 // Do not expose worker messages, which can include arbitrary remote text.
 function workerError(code: string, retryAfterMs?: number): Error {
   switch (code) {
@@ -221,7 +228,7 @@ export async function renderRequest<R extends Request>(
   if (!header.success || header.data.requestId !== requestId) throw unavailable();
   const { error } = header.data;
   if (error?.code === 'unknown_option' && operation === 'readPage' && request.options?.format)
-    throw unavailable();
+    throw new UnsupportedPageFormat();
   if (error) throw workerError(error.code, error.retryAfterMs);
   const response = responses[operation].safeParse(raw);
   if (!response.success) throw unavailable();

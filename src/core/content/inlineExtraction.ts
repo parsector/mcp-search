@@ -1,5 +1,6 @@
 import { capabilityState } from '../security/capabilities';
 import { scope } from '../security/budget';
+import { getEnvironment } from '../../config/environment';
 
 // Browser output has independent size and complexity. Always isolate it.
 export function canExtractInline(html: string) {
@@ -7,6 +8,7 @@ export function canExtractInline(html: string) {
     Buffer.byteLength(html) <= 256 &&
     (html.match(/</g)?.length ?? 0) <= 8 &&
     scope().end - performance.now() > 250 &&
-    !capabilityState().capabilities.browserExtraction
+    !capabilityState().capabilities.browserExtraction &&
+    !getEnvironment().RENDER_WORKER_SOCKET
   );
 }

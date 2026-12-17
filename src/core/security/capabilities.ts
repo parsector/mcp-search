@@ -3,28 +3,50 @@ import { capabilityChanged } from './capabilityEvents';
 import type { Browser } from 'playwright';
 import { getEnvironment, type Environment } from '../../config/environment';
 import { BrowserFailureError, ControlError } from '../errors';
+import { UnsupportedPageFormat, workerReadiness } from '../renderWorker';
 import { flows, pinned } from './policy';
-import { checkDeadline, scope, onCancel, track, boundedCleanup, CleanupError } from './budget';
+import {
+  checkDeadline,
+  scope,
+  onCancel,
+  track,
+  boundedCleanup,
+  CleanupError,
+  type Budget,
+} from './budget';
 
 type BrowserStatus = 'sandbox_unverified' | 'browser_missing' | 'verified' | 'probe_pending';
 const status = new WeakMap<Environment, BrowserStatus>();
+type WorkerState = Awaited<ReturnType<typeof workerReadiness>>;
+const workers = new WeakMap<Environment, WorkerState>();
+const legacyHtml = new WeakMap<Environment, string>();
+
 function buildState(
   env: Environment,
   reason: BrowserStatus,
   embeddingPinned: boolean,
   searchPinned: boolean
 ) {
-  const browser = reason === 'verified';
+  const worker = workers.get(env);
+  const browser = env.RENDER_WORKER_SOCKET
+    ? !!worker?.supportedOperations.includes('readPage') &&
+      legacyHtml.get(env) !== worker.instanceId
+    : reason === 'verified';
+  const screenshots = env.RENDER_WORKER_SOCKET
+    ? !!worker?.supportedOperations.includes('screenshot')
+    : browser;
+  const unavailable = reason === 'verified' ? 'browser_missing' : reason;
   const { embed, search } = flows(env);
   return Object.freeze({
     capabilities: Object.freeze({
       httpExtraction: true,
       browserExtraction: browser,
-      screenshots: browser,
+      screenshots,
       semanticSearch: embed && embeddingPinned,
     }),
     reasons: Object.freeze({
-      ...(reason !== 'verified' && { browserExtraction: reason, screenshots: reason }),
+      ...(!browser && { browserExtraction: unavailable }),
+      ...(!screenshots && { screenshots: unavailable }),
       ...(embed && !embeddingPinned && { semanticSearch: 'endpoint_denied' }),
       ...(search && !searchPinned && { search: 'endpoint_denied' }),
       ...(!embed && { semanticSearch: 'disclosure_denied' }),
@@ -93,13 +115,69 @@ function permanentFailure(error: unknown): BrowserStatus | undefined {
 }
 
 const probing = new WeakMap<Environment, Promise<void>>();
+async function updateWorker(env: Environment, state?: WorkerState) {
+  if (env !== getEnvironment()) return;
+  const previous = capabilityState().capabilities;
+  if (state) workers.set(env, state);
+  else workers.delete(env);
+  status.set(env, state ? 'verified' : 'sandbox_unverified');
+  published.delete(env);
+  const current = capabilityState().capabilities;
+  if (
+    previous.screenshots !== current.screenshots ||
+    previous.browserExtraction !== current.browserExtraction
+  )
+    await capabilityChanged();
+}
+
+// MCP dispatch and a subsequent browser stage share the call's budget.
+// A direct handler call owns its own budget and needs the same live check.
+const checked = new WeakSet<Budget>();
+export async function checkWorkerForCall() {
+  const { budget } = scope();
+  if (!checked.has(budget)) {
+    await probeBrowser();
+    checkDeadline();
+    checked.add(budget);
+  }
+}
+
+export async function withRenderWorker<T>(
+  capability: 'browserExtraction' | 'screenshots',
+  work: () => Promise<T>
+) {
+  const env = getEnvironment();
+  if (!env.RENDER_WORKER_SOCKET) throw new ControlError('capability_unavailable');
+  await checkWorkerForCall();
+  const state = workers.get(env);
+  if (!state || !capabilityState().capabilities[capability])
+    throw new ControlError('capability_unavailable');
+  try {
+    return await work();
+  } catch (error) {
+    if (workers.get(env)?.instanceId === state.instanceId) {
+      if (error instanceof UnsupportedPageFormat) {
+        legacyHtml.set(env, state.instanceId);
+        await updateWorker(env, workers.get(env));
+      } else if (error instanceof ControlError && error.reason === 'capability_unavailable')
+        await updateWorker(env);
+    }
+    throw error;
+  }
+}
+
 export async function probeBrowser() {
   const env = getEnvironment();
   const previous = status.get(env);
-  if (previous && previous !== 'probe_pending') return;
+  if (!env.RENDER_WORKER_SOCKET && previous && previous !== 'probe_pending') return;
   if (probing.has(env)) return probing.get(env);
   const probe = (async () => {
     try {
+      if (env.RENDER_WORKER_SOCKET) {
+        const state = await workerReadiness().catch(() => undefined);
+        await updateWorker(env, state);
+        return;
+      }
       const browser = await launch();
       try {
         await assertSandbox(browser);
@@ -124,13 +202,14 @@ export async function probeBrowser() {
 }
 
 export async function retryBrowserProbe() {
-  if (status.get(getEnvironment()) === 'probe_pending') {
+  const env = getEnvironment();
+  if (env.RENDER_WORKER_SOCKET || status.get(env) === 'probe_pending') {
     await probeBrowser();
   }
 }
 
 export async function withBrowser<T>(work: (browser: Browser) => Promise<T>) {
-  if (!capabilityState().capabilities.browserExtraction)
+  if (getEnvironment().RENDER_WORKER_SOCKET || !capabilityState().capabilities.browserExtraction)
     throw new ControlError('capability_unavailable');
   checkDeadline();
 

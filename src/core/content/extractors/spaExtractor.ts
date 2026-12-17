@@ -2,12 +2,17 @@ import type { Page as SpaPage } from 'playwright';
 import { openSnapshot, type Snapshot } from './snapshot';
 import {
   type PageToken,
+  claimNavigation,
+  browserRequest,
   withAcquisition,
   withPage,
   scope,
   requireLimit,
 } from '../../security/budget';
-import { capabilityState, withBrowser } from '../../security/capabilities';
+import { capabilityState, withBrowser, withRenderWorker } from '../../security/capabilities';
+import { getEnvironment } from '../../../config/environment';
+import { renderRequest } from '../../renderWorker';
+import { inspectOutbound } from '../../security/outbound/inspector';
 import { ControlError } from '../../errors';
 import { assertPublicHttpUrl } from '../../security/publicHttpUrl';
 import { randomUUID } from 'node:crypto';
@@ -396,7 +401,11 @@ export async function extractWithSpa(
   options: ExtractorOptions,
   renderedHtml?: string
 ): Promise<ExtractionResult> {
-  if (renderedHtml === undefined && !capabilityState().capabilities.browserExtraction)
+  if (
+    renderedHtml === undefined &&
+    !getEnvironment().RENDER_WORKER_SOCKET &&
+    !capabilityState().capabilities.browserExtraction
+  )
     throw new BrowserFailureError();
   return withPage(async token => {
     const { prepareSpa } = await import('../pageProcessor');
@@ -434,6 +443,24 @@ export async function renderSpa(
 
   return withAcquisition('render', new URL(options.url).href, token, async () => {
     assertPublicHttpUrl(options.url);
+    if (getEnvironment().RENDER_WORKER_SOCKET) {
+      inspectOutbound([options.url], logger);
+      return withRenderWorker('browserExtraction', async () => {
+        claimNavigation(new URL(options.url).href);
+        browserRequest();
+        const { data: renderedHtml, finalUrl } = await renderRequest({
+          operation: 'readPage',
+          url: options.url,
+          options: { format: 'html' },
+        });
+        const { budget } = scope();
+        const maxBytes = budget.limits.decodedBytes;
+        const bytes = Buffer.byteLength(renderedHtml);
+        requireLimit(bytes <= maxBytes);
+        budget.meter('decodedBytes', bytes);
+        return { renderedHtml, maxBytes, finalUrl };
+      });
+    }
     try {
       return await withBrowser(async browser => {
         const context = await withTimeout(

@@ -18,6 +18,7 @@ import type { PageMetadata } from './metadata';
 // The vector index stores rendered, overlapping chunks. Only an extraction
 // snapshot preserves the original offsets needed for literal page searches.
 export interface PageText {
+  finalUrl?: string;
   provenance?: Provenance;
   text: string;
   headings: HeadingInfo[];
@@ -86,6 +87,7 @@ export function rememberPageText(
 export function preparePageText(url: string, extraction: ExtractionResult, metadata: PageMetadata) {
   const owner = getEnvironment();
   const page = {
+    ...(extraction.finalUrl && { finalUrl: extraction.finalUrl }),
     text: extraction.textContent,
     headings: extraction.textHeadings ?? [],
     metadata,

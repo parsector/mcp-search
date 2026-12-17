@@ -1,7 +1,7 @@
 import { JSDOM, VirtualConsole } from 'jsdom';
 
-// Only used inside the disposable page processor. Never execute scripts or
-// fetch external resources while reading an already rendered document.
+// In production this runs inside the disposable page processor. The parity
+// harness also indexes inline edges on a separate inert copy of each DOM.
 export function openSnapshot(html: string, inlineMarker?: string) {
   const { window: view } = new JSDOM(html, { virtualConsole: new VirtualConsole() });
   const style = (element: Element) => view.getComputedStyle(element);

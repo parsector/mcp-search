@@ -1,6 +1,11 @@
 import { guardDelivery } from '../transport/deliveryGuard';
 import { onCapabilityChange } from '../core/security/capabilityEvents';
-import { capabilityState, retryBrowserProbe } from '../core/security/capabilities';
+import {
+  capabilityState,
+  checkWorkerForCall,
+  retryBrowserProbe,
+} from '../core/security/capabilities';
+import { getEnvironment } from '../config/environment';
 import { withCall, checkDeadline } from '../core/security/budget';
 import { flows } from '../core/security/policy';
 import { sessionFor } from '../core/security/continuations';
@@ -66,7 +71,11 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
   const childLogger = createChildLogger(correlationId);
 
   childLogger.debug('Listing available tools');
-  if (capabilityState().reasons?.screenshots === 'probe_pending') await retryBrowserProbe();
+  if (
+    getEnvironment().RENDER_WORKER_SOCKET ||
+    capabilityState().reasons?.screenshots === 'probe_pending'
+  )
+    await retryBrowserProbe();
 
   return {
     _meta: capabilityState(),
@@ -104,6 +113,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 
   try {
     childLogger.info({ tool: request.params.name }, 'Tool call received');
+    const worker = !!getEnvironment().RENDER_WORKER_SOCKET;
 
     // Extract progress token from request metadata
     const progressToken = request.params._meta?.progressToken;
@@ -111,6 +121,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     // The read handler owns its call and page deadlines. With no progress
     // subscriber an eligible literal hit needs no asynchronous callbacks.
     if (
+      !worker &&
       request.params.name === 'web.readFromPage' &&
       request.params.arguments?.find &&
       progressToken === undefined
@@ -143,6 +154,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     };
 
     const result = await withCall(async () => {
+      if (worker) await checkWorkerForCall();
       switch (request.params.name) {
         case 'web.search':
           SearchInput.parse(request.params.arguments);

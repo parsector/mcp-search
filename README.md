@@ -32,7 +32,13 @@ Follow this guide to create your Google Search API credentials: [Programmable Se
 
 [![Add MCP Server web-search to LM Studio](https://files.lmstudio.ai/deeplink/mcp-install-dark.svg)](https://lmstudio.ai/install-mcp?name=web-search&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBkaW1pdHJrL21jcC1zZWFyY2giXSwiZW52Ijp7IlNFQVJDSF9QUk9WSURFUiI6Imdvb2dsZSIsIlNFQVJDSF9FTkdJTkVfQVBJX0tFWSI6IltFTlRFUiBTRUFSQ0ggRU5HSU5FIEFQSSBLRVldIiwiR09PR0xFX1NFQVJDSF9FTkdJTkVfSUQiOiJbRU5URVIgR09PR0xFIFNFQVJDSCBFTkdJTkUgSURdIiwiQUxMT1dfU0VBUkNIX0RJU0NMT1NVUkUiOiJ0cnVlIn19)
 
-#### Install Playwright (optional - enables crawling SPAs)
+#### Use a render worker (optional)
+
+Set `RENDER_WORKER_SOCKET` and `RENDER_WORKER_TOKEN` together in the server's launch environment to use a v1 worker for screenshots and browser-backed extraction. Supply the token privately. A missing partner is a startup error. Leave both unset for local browser behavior.
+
+The server checks worker readiness when listing or calling tools. An unavailable worker disables browser extraction and removes `web.screenshot` from discovery. HTTP reads remain available. A stale screenshot call returns `capability_unavailable`. Worker mode never starts local Chromium. See [the verified builds and comparison rules](docs/render-worker-parity.md).
+
+#### Install Playwright (optional - enables local SPA rendering)
 
 The default `npx @dimitrk/mcp-search` setup runs without Playwright. To enable browser-backed SPA extraction and `web.screenshot` in an npm-based MCP config, install the Chromium browser once and include Playwright in the same `npx` execution environment as the MCP package:
 
@@ -889,7 +895,9 @@ const shot = await client.callTool({
 
 The screenshot payload contains a sourceId, `url` (the final URL), optional `requestedUrl` after a redirect, `capture`, encoded `width` and `height`, `bytes`, `truncated`, optional `downscaled`, and `warnings`. The second block is `{type: 'image', mimeType: 'image/jpeg', data: '<base64>'}`. Screenshot failures use the standard error envelope and have no image.
 
-The screenshot is limited to 1.15 million pixels, a 1,568 px longest edge, and 1,500,000 base64 characters. `truncated` means page content exceeded the 4,000 CSS px capture limit; `downscaled` means image dimensions were reduced. A near-uniform frame is retried once and may return `possibly_blank`. The tool blocks private, local, and cloud metadata addresses on navigation and subresource requests. The HTTP guard checks DNS answers at connection time. Browser operations require full Chromium with a verified sandbox. The server checks its runtime sandbox report before using remote content and removes screenshots from discovery if verification permanently fails.
+The screenshot is limited to 1.15 million pixels, a 1,568 px longest edge, and 1,500,000 base64 characters. `downscaled` means image dimensions were reduced. The tool blocks private, local, and cloud metadata addresses on navigation and subresource requests. Browser operations require a verified sandbox.
+
+Local Chromium clips pages at 4,000 CSS pixels and marks clipped results `truncated`. It retries near-uniform frames once and may return `possibly_blank`. Worker v1 reports its own clipping via `truncated` and provides no overlay dismissal or blank-frame retry. The fork returns `limit_exceeded` if the worker JPEG exceeds the fork's limits.
 
 #### `web.readFromPage`
 

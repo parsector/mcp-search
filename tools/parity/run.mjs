@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { boundaryOffsets, compareStrings, normalize } from './boundaries.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
-import { renderRequest, workerReadiness } from '../../dist/core/renderWorker.js';
+import { workerReadiness } from '../../dist/core/renderWorker.js';
 import {
   probeBrowser,
   capabilityState,
@@ -18,8 +18,7 @@ import {
 } from '../../dist/core/content/extractors/spaExtractor.js';
 import { handleScreenshot } from '../../dist/handlers/screenshot.js';
 import { processScreenshot } from '../../dist/handlers/screenshotImage.js';
-import { record } from '../../dist/mcp/results/envelope.js';
-import { publish, runTool } from '../../dist/mcp/results/publish.js';
+import { runTool } from '../../dist/mcp/results/publish.js';
 import { readPage } from '../../dist/mcp/results/pages.js';
 import { Result } from '../../dist/mcp/results/contract.js';
 import { logger } from '../../dist/utils/logger.js';
@@ -36,23 +35,11 @@ const quality = 80;
 
 // Compare the browser stage directly. Normal readFromPage calls may never
 // reach Playwright (cache, readability, cheerio, raw fallback).
-async function textSample(url, worker) {
+async function textSample(url) {
   let text;
   let boundaries;
   const result = await runTool(async () => {
-    let html;
-    if (worker) {
-      const response = await renderRequest({
-        operation: 'readPage',
-        url,
-        options: { format: 'html' },
-      });
-      assert.equal(response.truncated, false);
-      url = response.finalUrl;
-      assert.equal(response.contentType, 'text/html');
-      html = response.data;
-    }
-    const extraction = await extractWithSpa('', { url }, html);
+    const extraction = await extractWithSpa('', { url });
     text = extraction.textContent;
     const marker = randomUUID();
     const snapshot = inspectSnapshot(
@@ -66,7 +53,7 @@ async function textSample(url, worker) {
       {
         payload: {
           sourceId,
-          url,
+          url: extraction.finalUrl ?? url,
           title: null,
           lastCrawled: new Date().toISOString(),
           queries: [{ query: '', results: [{ id: '1', sourceId, text }] }],
@@ -79,34 +66,8 @@ async function textSample(url, worker) {
   return { text, boundaries, result };
 }
 
-async function workerShot(url) {
-  return runTool(async () => {
-    const shot = await renderRequest({
-      operation: 'screenshot',
-      url,
-      options: { viewport, capture, quality, format: 'jpeg' },
-    });
-    const bytes = Buffer.byteLength(shot.data, 'base64');
-    scope().budget.image(viewport.width * viewport.height, bytes);
-    return publish(
-      {
-        sources: [record('s1')],
-        truncated: shot.truncated,
-        payload: {
-          sourceId: 's1',
-          url: shot.finalUrl,
-          ...(shot.finalUrl !== url && { requestedUrl: url }),
-          capture,
-          ...viewport,
-          bytes,
-          truncated: shot.truncated,
-          warnings: [],
-        },
-      },
-      shot.data
-    );
-  });
-}
+const screenshot = url =>
+  handleScreenshot({ url, capture, ...viewport, quality, dismissOverlays: false }, logger);
 
 function body(result) {
   const value = Result.parse(result.structuredContent);
@@ -186,8 +147,8 @@ if (mode === 'worker') {
   console.log(readiness);
   const samples = [];
   for (const url of urls) {
-    const text = await textSample(url, true);
-    const shot = await workerShot(url);
+    const text = await textSample(url);
+    const shot = await screenshot(url);
     samples.push({ url, text, shot });
   }
   await writeFile(file, JSON.stringify({ readiness, samples }), { mode: 0o600, flag: 'wx' });
@@ -202,11 +163,8 @@ if (mode === 'worker') {
   await probeBrowser();
   assert.ok(capabilityState().capabilities.browserExtraction, 'local sandbox unavailable');
   for (const { url, text, shot } of samples) {
-    const local = await textSample(url, false);
-    const image = await handleScreenshot(
-      { url, capture, ...viewport, quality, dismissOverlays: false },
-      logger
-    );
+    const local = await textSample(url);
+    const image = await screenshot(url);
     const summary = sample =>
       body(sample.result).error?.code ?? sample.text.replace(/\s+/gu, ' ').trim().length;
     const report = {
