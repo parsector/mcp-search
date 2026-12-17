@@ -1,6 +1,8 @@
 // Run "worker" on the socket client and "compare" on a sandbox-capable host.
 // Keep credentials and the local Playwright process in separate environments.
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { boundaryOffsets, compareStrings, normalize } from './boundaries.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { renderRequest, workerReadiness } from '../../dist/core/renderWorker.js';
 import {
@@ -9,7 +11,11 @@ import {
   withBrowser,
 } from '../../dist/core/security/capabilities.js';
 import { withPage, scope } from '../../dist/core/security/budget.js';
-import { extractWithSpa } from '../../dist/core/content/extractors/spaExtractor.js';
+import {
+  extractWithSpa,
+  inspectSnapshot,
+  convertRendered,
+} from '../../dist/core/content/extractors/spaExtractor.js';
 import { handleScreenshot } from '../../dist/handlers/screenshot.js';
 import { processScreenshot } from '../../dist/handlers/screenshotImage.js';
 import { record } from '../../dist/mcp/results/envelope.js';
@@ -32,6 +38,7 @@ const quality = 80;
 // reach Playwright (cache, readability, cheerio, raw fallback).
 async function textSample(url, worker) {
   let text;
+  let boundaries;
   const result = await runTool(async () => {
     let html;
     if (worker) {
@@ -45,7 +52,15 @@ async function textSample(url, worker) {
       assert.equal(response.contentType, 'text/html');
       html = response.data;
     }
-    text = (await extractWithSpa('', { url }, html)).textContent;
+    const extraction = await extractWithSpa('', { url }, html);
+    text = extraction.textContent;
+    const marker = randomUUID();
+    const snapshot = inspectSnapshot(
+      extraction.renderedHtml,
+      scope().budget.limits.decodedBytes,
+      marker
+    );
+    boundaries = boundaryOffsets(text, convertRendered(snapshot, true).textContent, marker);
     const sourceId = 's1';
     return readPage(
       {
@@ -61,7 +76,7 @@ async function textSample(url, worker) {
       'parity'
     );
   });
-  return { text, result };
+  return { text, boundaries, result };
 }
 
 async function workerShot(url) {
@@ -107,8 +122,6 @@ function envelope(local, remote) {
   assert.equal(remote.payload?.url, local.payload?.url, 'final URL');
 }
 
-const normalize = text => text.replace(/\s+/gu, ' ').trim();
-
 function compareText(url, local, remote) {
   const a = body(local.result);
   const b = body(remote.result);
@@ -116,24 +129,12 @@ function compareText(url, local, remote) {
   if (url === urls[2]) assert.equal(a.error?.code, 'blocked_address');
   else {
     assert.ok(a.retrieval && b.retrieval, 'missing retrieval');
-    const left = normalize(local.text);
-    const right = normalize(remote.text);
-    assert.ok(left && right);
-    if (left !== right) {
-      let i = 0;
-      while (left[i] === right[i]) i++;
-      throw new Error(
-        'text differs at ' +
-          i +
-          ' ' +
-          JSON.stringify({
-            local: left.slice(i, i + 75),
-            worker: right.slice(i, i + 75),
-          })
-      );
-    }
-    const delivered = page => normalize(page.payload.queries[0].results.map(c => c.text).join(''));
-    assert.equal(delivered(a), delivered(b), 'delivered text differs');
+    compareStrings(local, remote);
+    const delivered = (page, sample) => ({
+      boundaries: sample.boundaries,
+      text: page.payload.queries[0].results.map(c => c.text).join(''),
+    });
+    compareStrings(delivered(a, local), delivered(b, remote));
   }
 }
 
@@ -206,10 +207,12 @@ if (mode === 'worker') {
       { url, capture, ...viewport, quality, dismissOverlays: false },
       logger
     );
-    const summary = sample => body(sample.result).error?.code ?? normalize(sample.text).length;
+    const summary = sample =>
+      body(sample.result).error?.code ?? sample.text.replace(/\s+/gu, ' ').trim().length;
     const report = {
       url,
       text: [summary(local), summary(text)],
+      normalized: [local, text].map(s => (s.text && s.boundaries ? normalize(s).length : null)),
       screenshot: [body(image).error?.code ?? 'jpeg', body(shot).error?.code ?? 'jpeg'],
     };
     for (const [label, check] of [
@@ -223,7 +226,7 @@ if (mode === 'worker') {
         if (differences && label === 'extraction' && local.text && text.text) {
           await writeFile(
             differences + '-' + urls.indexOf(url) + '.json',
-            JSON.stringify({ url, local: normalize(local.text), worker: normalize(text.text) }),
+            JSON.stringify({ url, local: normalize(local), worker: normalize(text) }),
             { mode: 0o600, flag: 'wx' }
           );
         }

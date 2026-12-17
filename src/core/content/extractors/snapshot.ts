@@ -2,7 +2,7 @@ import { JSDOM, VirtualConsole } from 'jsdom';
 
 // Only used inside the disposable page processor. Never execute scripts or
 // fetch external resources while reading an already rendered document.
-export function openSnapshot(html: string) {
+export function openSnapshot(html: string, inlineMarker?: string) {
   const { window: view } = new JSDOM(html, { virtualConsole: new VirtualConsole() });
   const style = (element: Element) => view.getComputedStyle(element);
   function hasBox(element: Element) {
@@ -22,12 +22,15 @@ export function openSnapshot(html: string) {
       const css = style(element);
       if (css.display === 'none' || css.getPropertyValue('content-visibility') === 'hidden') return;
       const block = /^(block|list-item|flex|grid|table|flow-root)/.test(css.display);
+      const inline = inlineMarker && (!css.display || css.display.startsWith('inline'));
+      if (inline) parts.push(inlineMarker);
       if (block || element.localName === 'br') parts.push('\n');
       for (const child of element.childNodes) {
         if (child instanceof view.Element) visit(child);
         else if (child instanceof view.Text && css.visibility === 'visible') parts.push(child.data);
       }
       if (block) parts.push('\n');
+      if (inline) parts.push(inlineMarker);
     }
     visit(root);
     return parts.join('');

@@ -329,8 +329,8 @@ function inspectDocument(
   };
 }
 
-export function inspectSnapshot(renderedHtml: string, maxBytes: number) {
-  const snapshot = openSnapshot(renderedHtml);
+export function inspectSnapshot(renderedHtml: string, maxBytes: number, inlineMarker?: string) {
+  const snapshot = openSnapshot(renderedHtml, inlineMarker);
   const marker = randomUUID();
   try {
     const data = inspectDocument(inspectionOptions(maxBytes, marker), snapshot);

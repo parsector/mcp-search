@@ -1,5 +1,20 @@
 # Render worker parity trials
 
+## Inline boundaries
+
+Before comparison, treat every inline-element boundary between nonempty text
+runs as one space. Insert a space if none is present, collapse whitespace runs
+and trim. Apply the same rule independently to local and worker text, both
+before and after publication. Neither side supplies the other's boundaries.
+
+The harness marks entry and exit of inline elements in a separate inert
+snapshot of each rendered DOM. It counts offsets in non-whitespace UTF-16
+units after the fork's cleanup, so added spaces do not move the boundaries.
+The marked copy must match every non-whitespace character of its original
+in order or the sample fails. Only the offsets are used. The comparison keeps
+intra-run word breaks, punctuation, case, order and repetitions. The first
+length pair retains the old whitespace-only measurement for comparison.
+
 ## Rendered HTML trial, 2026-12-16
 
 **Parity failed on the JavaScript fixture.** Leave both worker variables unset for the MCP server. Registration and browser routing are unchanged. No version bump or cutover.
